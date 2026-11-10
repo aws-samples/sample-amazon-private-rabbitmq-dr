@@ -1,0 +1,63 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  A private Amazon MQ for RabbitMQ broker for one Region of the DR setup.
+  Deployed once per Region (primary in Tokyo, standby in Sydney).
+
+Parameters:
+  ProjectName:
+    Type: String
+  RoleName:
+    Type: String
+    AllowedValues: [primary, standby]
+  EngineVersion:
+    Type: String
+    Default: '4.3'
+    AllowedValues: ['4.3']
+  HostInstanceType:
+    Type: String
+    Default: mq.m7g.medium
+  DeploymentMode:
+    Type: String
+    Default: SINGLE_INSTANCE
+    AllowedValues: [SINGLE_INSTANCE, CLUSTER_MULTI_AZ]
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Private subnet for the broker (single subnet is sufficient for private brokers)
+  SecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+  Username:
+    Type: String
+  Password:
+    Type: String
+    NoEcho: true
+
+Resources:
+  Broker:
+    Type: AWS::AmazonMQ::Broker
+    Properties:
+      BrokerName: !Sub '${ProjectName}-${RoleName}'
+      EngineType: RABBITMQ
+      EngineVersion: !Ref EngineVersion
+      HostInstanceType: !Ref HostInstanceType
+      DeploymentMode: !Ref DeploymentMode
+      PubliclyAccessible: false
+      AutoMinorVersionUpgrade: true
+      EncryptionOptions:
+        UseAwsOwnedKey: true
+      SubnetIds: [!Ref SubnetId]
+      SecurityGroups: [!Ref SecurityGroupId]
+      Logs:
+        General: true
+      Users:
+        - Username: !Ref Username
+          Password: !Ref Password
+
+Outputs:
+  BrokerId:
+    Value: !Ref Broker
+  BrokerArn:
+    Value: !GetAtt Broker.Arn
+  AmqpEndpoints:
+    Value: !Join [',', !GetAtt Broker.AmqpEndpoints]

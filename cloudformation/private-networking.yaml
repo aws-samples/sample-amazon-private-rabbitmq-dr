@@ -1,0 +1,68 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Amazon MQ Private Networking primitives (blog Steps 2-4), deployed in the
+  standby Region (Sydney): a VPC Lattice resource gateway in VPC-B, a resource
+  configuration pointing at the primary broker in Tokyo, and a RAM resource
+  share. Associating the share with the standby broker is done with the CLI
+  (blog Steps 5-6) because AWS::AmazonMQ::Broker does not yet expose it.
+
+Parameters:
+  ProjectName:
+    Type: String
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: Standby VPC (VPC-B) hosting the resource gateway
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Subnets sharing at least one AZ with the standby broker
+  SecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: SG allowing outbound TCP 5671 toward the primary VPC CIDR
+  PrimaryBrokerEndpoint:
+    Type: String
+    Description: Primary broker DNS endpoint in Tokyo (b-xxxx.mq.ap-northeast-1.amazonaws.com)
+
+Resources:
+  ResourceGateway:
+    Type: AWS::VpcLattice::ResourceGateway
+    Properties:
+      Name: !Sub '${ProjectName}-resource-gateway'
+      VpcIdentifier: !Ref VpcId
+      SubnetIds: !Ref SubnetIds
+      IpAddressType: IPV4
+      SecurityGroupIds: [!Ref SecurityGroupId]
+
+  ResourceConfiguration:
+    Type: AWS::VpcLattice::ResourceConfiguration
+    Properties:
+      Name: !Sub '${ProjectName}-resource-configuration'
+      ResourceConfigurationType: SINGLE
+      ResourceGatewayId: !Ref ResourceGateway
+      ProtocolType: TCP
+      PortRanges: ['5671']
+      # CustomDomainName must match the primary broker certificate so that
+      # RabbitMQ 4.x TLS peer verification succeeds.
+      CustomDomainName: !Ref PrimaryBrokerEndpoint
+      ResourceConfigurationDefinition:
+        DnsResource:
+          DomainName: !Ref PrimaryBrokerEndpoint
+          IpAddressType: IPV4
+
+  ResourceShare:
+    Type: AWS::RAM::ResourceShare
+    Properties:
+      Name: !Sub '${ProjectName}-primary-share'
+      # Amazon MQ requires the share to allow external principals, even for
+      # same-account use. A share restricted to the org cannot be associated.
+      AllowExternalPrincipals: true
+      ResourceArns: [!GetAtt ResourceConfiguration.Arn]
+
+Outputs:
+  ResourceGatewayId:
+    Value: !Ref ResourceGateway
+  ResourceConfigurationArn:
+    Value: !GetAtt ResourceConfiguration.Arn
+  ResourceShareArn:
+    Value: !GetAtt ResourceShare.Arn

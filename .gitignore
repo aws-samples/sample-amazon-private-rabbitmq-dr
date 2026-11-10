@@ -1,0 +1,13 @@
+# Local deployment state (resource IDs, broker hosts)
+.state/
+
+# Secrets and local overrides
+*.env
+.env*
+
+# OS and editor files
+.DS_Store
+__MACOSX/
+*.swp
+.idea/
+.vscode/

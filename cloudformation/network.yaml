@@ -1,0 +1,215 @@
+# Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+# SPDX-License-Identifier: MIT-0
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Network foundation for one Region of the cross-region RabbitMQ DR setup:
+  a VPC with two private subnets (for the broker, the VPC Lattice resource
+  gateway, and a jump host), private routing, security groups, SSM interface
+  endpoints, and a jump host reachable through AWS Systems Manager Session
+  Manager. The design is fully private: no public subnet, internet gateway, or
+  NAT gateway.
+
+Parameters:
+  ProjectName:
+    Type: String
+  RoleName:
+    Type: String
+    AllowedValues: [primary, standby]
+  VpcCidr:
+    Type: String
+  PrivateSubnet1Cidr:
+    Type: String
+  PrivateSubnet2Cidr:
+    Type: String
+  PeerVpcCidr:
+    Type: String
+    Description: CIDR of the VPC in the other Region (for broker security group rules)
+  JumpHostInstanceType:
+    Type: String
+    Default: t3.micro
+  LatestAl2023Ami:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{ Key: Name, Value: !Sub '${ProjectName}-${RoleName}-vpc' }]
+
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !Ref PrivateSubnet1Cidr
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{ Key: Name, Value: !Sub '${ProjectName}-${RoleName}-private-1' }]
+
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !Ref PrivateSubnet2Cidr
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags: [{ Key: Name, Value: !Sub '${ProjectName}-${RoleName}-private-2' }]
+
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: !Sub '${ProjectName}-${RoleName}-private-rt' }]
+
+  PrivateSubnet1Assoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      SubnetId: !Ref PrivateSubnet1
+
+  PrivateSubnet2Assoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      SubnetId: !Ref PrivateSubnet2
+
+  # Security group for the broker ENIs and the VPC Lattice resource gateway.
+  BrokerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub '${ProjectName}-${RoleName} broker and resource gateway SG'
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 5671
+          ToPort: 5671
+          CidrIp: !Ref VpcCidr
+          Description: AMQPS from within this VPC (jump host, federation)
+        - IpProtocol: tcp
+          FromPort: 5671
+          ToPort: 5671
+          CidrIp: !Ref PeerVpcCidr
+          Description: AMQPS from the peer Region VPC (cross-region federation)
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: !Ref VpcCidr
+          Description: RabbitMQ management HTTPS from within this VPC
+      Tags: [{ Key: Name, Value: !Sub '${ProjectName}-${RoleName}-broker-sg' }]
+
+  # Security group for the SSM interface endpoints (HTTPS from within the VPC).
+  EndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub '${ProjectName}-${RoleName} SSM interface endpoint SG'
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: !Ref VpcCidr
+          Description: HTTPS from within this VPC (jump host to SSM endpoints)
+      Tags: [{ Key: Name, Value: !Sub '${ProjectName}-${RoleName}-endpoint-sg' }]
+
+  # Interface endpoints so the private jump host reaches Systems Manager without
+  # a public subnet, internet gateway, or NAT gateway.
+  SsmEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ssm'
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref PrivateSubnet1]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+
+  SsmMessagesEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ssmmessages'
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref PrivateSubnet1]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+
+  Ec2MessagesEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub 'com.amazonaws.${AWS::Region}.ec2messages'
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref PrivateSubnet1]
+      SecurityGroupIds: [!Ref EndpointSecurityGroup]
+
+  JumpHostRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${ProjectName}-${RoleName}-jump-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+
+  JumpHostProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref JumpHostRole]
+
+  # Egress is scoped to exactly what the jump host needs: HTTPS to the SSM
+  # interface endpoints and the broker management API (both in this VPC), and
+  # AMQPS to the brokers in this VPC and the peer Region VPC (connectivity
+  # check over peering). DNS and IMDS use link-local addresses, which security
+  # groups do not evaluate.
+  JumpHostSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub '${ProjectName}-${RoleName} jump host SG (egress only)'
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: !Ref VpcCidr
+          Description: HTTPS to SSM interface endpoints and broker management API in this VPC
+        - IpProtocol: tcp
+          FromPort: 5671
+          ToPort: 5671
+          CidrIp: !Ref VpcCidr
+          Description: AMQPS to the broker in this VPC
+        - IpProtocol: tcp
+          FromPort: 5671
+          ToPort: 5671
+          CidrIp: !Ref PeerVpcCidr
+          Description: AMQPS connectivity check to the peer Region broker (over VPC peering)
+      Tags: [{ Key: Name, Value: !Sub '${ProjectName}-${RoleName}-jump-sg' }]
+
+  JumpHost:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref JumpHostInstanceType
+      ImageId: !Ref LatestAl2023Ami
+      EbsOptimized: true
+      # Require IMDSv2: the SSM agent on AL2023 uses session tokens natively.
+      MetadataOptions:
+        HttpTokens: required
+        HttpEndpoint: enabled
+      IamInstanceProfile: !Ref JumpHostProfile
+      SubnetId: !Ref PrivateSubnet1
+      SecurityGroupIds: [!Ref JumpHostSecurityGroup]
+      Tags: [{ Key: Name, Value: !Sub '${ProjectName}-${RoleName}-jump' }]
+
+Outputs:
+  VpcId: { Value: !Ref Vpc }
+  VpcCidr: { Value: !Ref VpcCidr }
+  PrivateSubnet1Id: { Value: !Ref PrivateSubnet1 }
+  PrivateSubnet2Id: { Value: !Ref PrivateSubnet2 }
+  PrivateRouteTableId: { Value: !Ref PrivateRouteTable }
+  BrokerSecurityGroupId: { Value: !Ref BrokerSecurityGroup }
+  JumpHostInstanceId: { Value: !Ref JumpHost }
